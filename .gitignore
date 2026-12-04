@@ -1,0 +1,6 @@
+# private identity keys: never commit
+*.pem
+
+# build outputs
+/chat
+*.exe
