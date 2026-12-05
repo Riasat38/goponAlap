@@ -17,13 +17,20 @@ import (
 	"goponAlap/internal/ui/console"
 )
 
+const dialRetryFor = 20 * time.Second
+
 func main() {
 	idPath := flag.String("id", "identity.pem", "path to the identity key file")
 	port := flag.String("port", "9000", "TCP port to listen on / connect to")
+	listen := flag.Bool("listen", false, "wait for the peer to connect (skips the IP prompt)")
+	peer := flag.String("peer", "", "peer IP address to connect to (skips the IP prompt)")
 	flag.Parse()
 
 	if p, err := strconv.Atoi(*port); err != nil || p < 1 || p > 65535 {
 		fatal("invalid port %q", *port)
+	}
+	if *listen && *peer != "" {
+		fatal("use either -listen or -peer, not both")
 	}
 
 	// Phase 0: identity
@@ -45,16 +52,23 @@ func main() {
 	// ONE buffered reader for stdin, shared with the console, so no
 	// typed-ahead input is lost between the IP prompt and the chat.
 	stdin := bufio.NewReader(os.Stdin)
-	fmt.Print("Peer IP (leave empty to wait for a connection): ")
-	line, _ := stdin.ReadString('\n')
-	ip := strings.TrimSpace(line)
+
+	ip := strings.TrimSpace(*peer)
+	if !*listen && ip == "" {
+		fmt.Print("Peer IP (leave empty to wait for a connection): ")
+		line, _ := stdin.ReadString('\n')
+		ip = strings.TrimSpace(line)
+	}
 
 	// Phase 1: connection
 	var conn net.Conn
 	if ip == "" {
 		conn, err = listenOnce(*port)
 	} else {
-		conn, err = net.DialTimeout("tcp", net.JoinHostPort(ip, *port), 10*time.Second)
+		if net.ParseIP(ip) == nil {
+			fatal("%q is not a valid IP address", ip)
+		}
+		conn, err = dialRetry(net.JoinHostPort(ip, *port), dialRetryFor)
 	}
 	if err != nil {
 		fatal("connection failed: %v", err)
@@ -84,6 +98,28 @@ func listenOnce(port string) (net.Conn, error) {
 	}
 	fmt.Println("Waiting for a connection...")
 	return ln.Accept()
+}
+
+// dialRetry keeps trying until the peer is listening or the time runs out,
+// so the start order of the two clients does not matter.
+func dialRetry(addr string, total time.Duration) (net.Conn, error) {
+	fmt.Printf("Connecting to %s ...\n", addr)
+	deadline := time.Now().Add(total)
+	announced := false
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+		if err == nil {
+			return conn, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		if !announced {
+			fmt.Println("Peer not listening yet, retrying...")
+			announced = true
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 }
 
 func localIPv4s() []string {
