@@ -19,34 +19,43 @@ const help = `Commands:
   /sendkey   send your public key to the peer
   /yes       peer fingerprint matches (verify peer)
   /no        peer fingerprint does NOT match (discard peer key)
-  /keyagree  start key agreement (Phase 4)
-  /status    show protocol state and peer fingerprint
+  /keyagree  start authenticated key agreement (you generate the AES-256 key)
+  /status    show protocol state, encryption and peer fingerprint
   /quit      close the connection and exit
-Anything else is sent as a chat message.
+Anything else is sent as a chat message (encrypted once SECURE).
 `
+
+const (
+	prompt     = "- "
+	colorGreen = "\x1b[32m"
+	colorRed   = "\x1b[31m"
+	colorReset = "\x1b[0m"
+)
 
 type printer func(format string, a ...any)
 
-// Run drives the console until the user quits or the peer disconnects.
 func Run(s *session.Session, in io.Reader, out io.Writer) {
-	var outMu sync.Mutex // two goroutines print; keep lines whole
+	var outMu sync.Mutex
 	printf := func(format string, a ...any) {
 		outMu.Lock()
 		defer outMu.Unlock()
 		fmt.Fprintf(out, format, a...)
 	}
 
-	// Goroutine 1: print every event the session emits.
+	color := enableColors()
+
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for ev := range s.Events() {
-			printEvent(printf, ev)
+			printf("\r")
+			printEvent(printf, ev, color)
+			if _, last := ev.(session.Disconnected); !last {
+				printf("%s", prompt)
+			}
 		}
 	}()
 
-	// Goroutine 2: read stdin lines (a blocking read can't be interrupted,
-	// so it runs separately and we select on it).
 	lines := make(chan string)
 	go func() {
 		sc := bufio.NewScanner(in)
@@ -57,21 +66,22 @@ func Run(s *session.Session, in io.Reader, out io.Writer) {
 	}()
 
 	printf("%s", help)
+	printf("%s", prompt)
 	for {
 		select {
-		case <-done: // peer disconnected
+		case <-done:
 			return
 		case line, ok := <-lines:
-			if !ok || handleLine(s, line, printf) { // stdin closed or /quit
+			if !ok || handleLine(s, line, printf) {
 				s.Close()
-				<-done // wait until "disconnected" is printed
+				<-done
 				return
 			}
+			printf("%s", prompt)
 		}
 	}
 }
 
-// handleLine runs one command or sends chat. Returns true to quit.
 func handleLine(s *session.Session, line string, printf printer) bool {
 	line = strings.TrimSpace(line)
 	if line == "" {
@@ -108,9 +118,17 @@ func handleLine(s *session.Session, line string, printf printer) bool {
 	case "/keyagree":
 		if err := s.StartKeyAgreement(); err != nil {
 			printf("!!! %v\n", err)
+		} else {
+			printf("KEY_INIT sent, waiting for the peer...\n")
 		}
 	case "/status":
-		printf("state: %s\n", s.State())
+		st := s.State()
+		printf("state: %s\n", st)
+		if st == session.Secure {
+			printf("encryption: ON (AES-256-GCM)\n")
+		} else {
+			printf("encryption: OFF\n")
+		}
 		if fp, ok := s.PeerFingerprint(); ok {
 			printf("peer fingerprint:\n  %s\n", fp)
 		} else {
@@ -124,22 +142,34 @@ func handleLine(s *session.Session, line string, printf printer) bool {
 	return false
 }
 
-func printEvent(printf printer, ev session.Event) {
+func printEvent(printf printer, ev session.Event, color bool) {
+	paint := func(c, text string) string {
+		if color {
+			return c + text + colorReset
+		}
+		return text
+	}
 	switch e := ev.(type) {
 	case session.ChatReceived:
 		tag := "plain"
 		if e.Encrypted {
 			tag = "secure"
 		}
-		printf("peer [%s]: %s\n", tag, sanitize(e.Text))
+		printf("%s\n", paint(colorGreen, fmt.Sprintf("peer [%s]: %s", tag, sanitize(e.Text))))
 	case session.PeerKeyReceived:
 		printf("\nPeer public-key fingerprint:\n  %s\n", e.Fingerprint)
 		printf("Ask your peer to read their /fp aloud over a separate channel.\n")
 		printf("Type /yes only if ALL 16 groups match, otherwise /no.\n\n")
+	case session.VerifyStep:
+		status := paint(colorGreen, "OK  ")
+		if !e.OK {
+			status = paint(colorRed, "FAIL")
+		}
+		printf("  [verify] %-22s %s  %s\n", e.Name, status, e.Detail)
 	case session.StateChanged:
 		printf("*** state: %s -> %s ***\n", e.From, e.To)
 	case session.Warning:
-		printf("!!! WARNING: %s\n", sanitize(e.Msg))
+		printf("%s\n", paint(colorRed, "!!! WARNING: "+sanitize(e.Msg)))
 	case session.Disconnected:
 		if e.Err != nil {
 			printf("*** disconnected: %v ***\n", e.Err)
@@ -149,9 +179,7 @@ func printEvent(printf printer, ev session.Event) {
 	}
 }
 
-// sanitize stops a malicious peer from injecting terminal control
-// sequences (e.g. ESC codes that fake a "*** state: SECURE ***" line,
-// clear the screen, or reverse text with Unicode bidi overrides).
+// sanitize stops a malicious peer from injecting terminal control sequences.
 func sanitize(s string) string {
 	s = strings.ToValidUTF8(s, "\uFFFD")
 	return strings.Map(func(r rune) rune {

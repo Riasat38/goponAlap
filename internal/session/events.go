@@ -24,9 +24,16 @@ type Warning struct{ Msg string }
 type Disconnected struct{ Err error }
 
 // Phase 4 adds: type VerifyStep struct{ Name string; OK bool; Detail string }
+// VerifyStep: one check of the key-agreement verification (A1-A4 / B0-B4).
+type VerifyStep struct {
+	Name   string
+	OK     bool
+	Detail string
+}
 
 func (ChatReceived) isEvent()    {}
 func (PeerKeyReceived) isEvent() {}
 func (StateChanged) isEvent()    {}
 func (Warning) isEvent()         {}
 func (Disconnected) isEvent()    {}
+func (VerifyStep) isEvent()      {}
